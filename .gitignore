@@ -1,5 +1,8 @@
 __pycache__/
 *.py[cod]
-data/*.db
-data/*.db-*
 
+# data/scoreboard.db 는 함께 올린다. 다만 WAL 임시 파일은 서버가 켜져 있는 동안에만
+# 존재하는 중간 상태라 올리면 오히려 DB가 깨질 수 있어 제외한다.
+data/*.db-wal
+data/*.db-shm
+data/*.db-journal
