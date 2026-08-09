@@ -6,6 +6,7 @@ import json
 import mimetypes
 import os
 import re
+import socket
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -17,8 +18,15 @@ from urllib.parse import quote, unquote, urlparse
 
 ROOT = Path(__file__).resolve().parent
 STATIC_DIR = ROOT / "static"
+# 현황판이 쓰는 폰트와 마스코트는 static 밖에 있어서 별도로 열어준다.
+ASSET_DIRS = {"font": ROOT / "font", "Image": ROOT / "Image"}
 DEFAULT_DB = ROOT / "data" / "scoreboard.db"
 STATUSES = {"준비 중", "진행 중", "종료"}
+MAX_MEMBERS_PER_TEAM = 30
+
+mimetypes.add_type("font/ttf", ".ttf")
+mimetypes.add_type("font/otf", ".otf")
+mimetypes.add_type("font/woff2", ".woff2")
 
 
 def db_path() -> Path:
@@ -29,6 +37,9 @@ def connect() -> sqlite3.Connection:
     connection = sqlite3.connect(db_path(), timeout=10)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
+    # 여러 기기가 동시에 접속하면 점수 입력(쓰기)과 현황판 폴링(읽기)이 겹친다.
+    # WAL 모드에서는 읽기가 쓰기를 막지 않으므로 "database is locked"를 피할 수 있다.
+    connection.execute("PRAGMA journal_mode = WAL")
     return connection
 
 
@@ -72,6 +83,16 @@ def init_db() -> None:
                 UNIQUE (event_id, name)
             );
 
+            CREATE TABLE IF NOT EXISTS members (
+                id INTEGER PRIMARY KEY,
+                team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+                name TEXT NOT NULL COLLATE NOCASE,
+                sort_order INTEGER NOT NULL,
+                UNIQUE (team_id, name)
+            );
+
+            CREATE INDEX IF NOT EXISTS members_team_idx ON members(team_id);
+
             CREATE TABLE IF NOT EXISTS games (
                 id INTEGER PRIMARY KEY,
                 event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
@@ -106,6 +127,15 @@ class ApiError(Exception):
         self.message = message
 
 
+def resolve_inside(base: Path, relative: str) -> Path:
+    """`..`로 폴더 밖 파일을 요청하는 경로를 막는다."""
+    base = base.resolve()
+    target = (base / relative).resolve()
+    if target != base and base not in target.parents:
+        raise ApiError(HTTPStatus.FORBIDDEN, "접근할 수 없는 경로입니다.")
+    return target
+
+
 def require_text(value: object, label: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ApiError(HTTPStatus.BAD_REQUEST, f"{label}을(를) 입력해주세요.")
@@ -122,6 +152,47 @@ def require_int(value: object, label: str) -> int:
     return value
 
 
+def parse_members(value: object) -> list[str]:
+    """조원 입력을 이름 목록으로 정리한다. 화면에서는 쉼표로 구분한 한 줄로 들어온다."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        raw = re.split(r"[,\n]", value)
+    elif isinstance(value, list):
+        raw = [item.get("name") if isinstance(item, dict) else item for item in value]
+    else:
+        raise ApiError(HTTPStatus.BAD_REQUEST, "조원 목록 형식을 확인해주세요.")
+
+    names = [item.strip() for item in raw if isinstance(item, str) and item.strip()]
+    if len(names) > MAX_MEMBERS_PER_TEAM:
+        raise ApiError(HTTPStatus.BAD_REQUEST, f"조원은 한 조에 {MAX_MEMBERS_PER_TEAM}명까지 등록할 수 있습니다.")
+    if any(len(name) > 40 for name in names):
+        raise ApiError(HTTPStatus.BAD_REQUEST, "조원 이름은 40자까지 입력할 수 있습니다.")
+    if len({name.casefold() for name in names}) != len(names):
+        raise ApiError(HTTPStatus.BAD_REQUEST, "같은 조 안에서 조원 이름이 중복될 수 없습니다.")
+    return names
+
+
+def replace_members(db: sqlite3.Connection, team_id: int, names: list[str]) -> None:
+    """조원에는 점수가 달리지 않으므로 통째로 지우고 다시 넣어도 잃는 데이터가 없다."""
+    db.execute("DELETE FROM members WHERE team_id = ?", (team_id,))
+    for order, name in enumerate(names):
+        db.execute(
+            "INSERT INTO members(team_id, name, sort_order) VALUES (?, ?, ?)",
+            (team_id, name, order),
+        )
+
+
+def team_members(db: sqlite3.Connection, team_id: int) -> list[dict]:
+    return [
+        dict(row)
+        for row in db.execute(
+            "SELECT id, team_id, name FROM members WHERE team_id = ? ORDER BY sort_order, id",
+            (team_id,),
+        )
+    ]
+
+
 def fetch_event(db: sqlite3.Connection, event_id: int) -> sqlite3.Row:
     event = db.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone()
     if event is None:
@@ -134,7 +205,9 @@ def list_events(db: sqlite3.Connection) -> list[dict]:
         """
         SELECT e.*,
                (SELECT COUNT(*) FROM teams t WHERE t.event_id = e.id) AS team_count,
-               (SELECT COUNT(*) FROM games g WHERE g.event_id = e.id) AS game_count
+               (SELECT COUNT(*) FROM games g WHERE g.event_id = e.id) AS game_count,
+               (SELECT COUNT(*) FROM members m
+                  JOIN teams t ON t.id = m.team_id WHERE t.event_id = e.id) AS member_count
         FROM events e
         ORDER BY CASE e.status WHEN '진행 중' THEN 0 WHEN '준비 중' THEN 1 ELSE 2 END,
                  COALESCE(e.event_date, '') DESC, e.id DESC
@@ -145,12 +218,13 @@ def list_events(db: sqlite3.Connection) -> list[dict]:
 
 def event_detail(db: sqlite3.Connection, event_id: int) -> dict:
     event = dict(fetch_event(db, event_id))
-    teams = [
-        dict(row)
-        for row in db.execute(
-            "SELECT * FROM teams WHERE event_id = ? ORDER BY sort_order, id", (event_id,)
-        )
-    ]
+    teams = []
+    for row in db.execute(
+        "SELECT * FROM teams WHERE event_id = ? ORDER BY sort_order, id", (event_id,)
+    ):
+        team = dict(row)
+        team["members"] = team_members(db, team["id"])
+        teams.append(team)
     games = []
     for game_row in db.execute(
         "SELECT * FROM games WHERE event_id = ? ORDER BY sort_order, id", (event_id,)
@@ -227,6 +301,7 @@ def create_event(db: sqlite3.Connection, data: dict) -> int:
         raise ApiError(HTTPStatus.BAD_REQUEST, "게임을 한 개 이상 등록해주세요.")
 
     team_names = [require_text(team.get("name") if isinstance(team, dict) else None, "조 이름") for team in teams]
+    team_members_list = [parse_members(team.get("members") if isinstance(team, dict) else None) for team in teams]
     game_names = [require_text(game.get("name") if isinstance(game, dict) else game, "게임 이름") for game in games]
     if len({name.casefold() for name in team_names}) != len(team_names):
         raise ApiError(HTTPStatus.BAD_REQUEST, "조 이름은 행사 안에서 중복될 수 없습니다.")
@@ -244,10 +319,11 @@ def create_event(db: sqlite3.Connection, data: dict) -> int:
         color = optional_text(team.get("color")) if isinstance(team, dict) else ""
         if not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
             color = palette[order % len(palette)]
-        db.execute(
+        team_id = db.execute(
             "INSERT INTO teams(event_id, name, color, sort_order) VALUES (?, ?, ?, ?)",
             (event_id, team_name, color, order),
-        )
+        ).lastrowid
+        replace_members(db, team_id, team_members_list[order])
     for order, game_name in enumerate(game_names):
         game_id = db.execute(
             "INSERT INTO games(event_id, name, sort_order) VALUES (?, ?, ?)",
@@ -263,11 +339,12 @@ def csv_response_data(db: sqlite3.Connection, event_id: int, kind: str) -> tuple
     output = io.StringIO(newline="")
     writer = csv.writer(output)
     if kind == "summary":
-        writer.writerow(["순위", "조 이름", *[game["name"] for game in board["games"]], "최종 합계"])
+        writer.writerow(["순위", "조 이름", "조원", *[game["name"] for game in board["games"]], "최종 합계"])
         for team in board["teams"]:
             writer.writerow([
                 team["rank"] or "-",
                 team["name"],
+                ", ".join(member["name"] for member in team["members"]),
                 *[score["total"] for score in team["game_scores"]],
                 team["total"],
             ])
@@ -375,6 +452,27 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(scoreboard(db, int(match.group(1))))
                 return
 
+            match = re.fullmatch(r"/api/events/(\d+)/scores/reset", path)
+            if method == "POST" and match:
+                event_id = int(match.group(1))
+                fetch_event(db, event_id)
+                if self.read_json().get("confirm") is not True:
+                    raise ApiError(HTTPStatus.BAD_REQUEST, "삭제 확인이 필요합니다.")
+                # 점수만 지운다. 조·게임·라운드 구성은 그대로 남아 바로 다시 채점할 수 있다.
+                deleted = db.execute(
+                    """
+                    DELETE FROM scores WHERE round_id IN (
+                        SELECT r.id FROM rounds r
+                        JOIN games g ON g.id = r.game_id
+                        WHERE g.event_id = ?
+                    )
+                    """,
+                    (event_id,),
+                ).rowcount
+                db.execute("UPDATE events SET updated_at = ? WHERE id = ?", (now(), event_id))
+                self.send_json({"deleted": deleted})
+                return
+
             match = re.fullmatch(r"/api/events/(\d+)/export/(summary|detail)\.csv", path)
             if method == "GET" and match:
                 filename, body = csv_response_data(db, int(match.group(1)), match.group(2))
@@ -396,11 +494,13 @@ class Handler(BaseHTTPRequestHandler):
                     color = optional_text(data.get("color"))
                     if not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
                         raise ApiError(HTTPStatus.BAD_REQUEST, "조 색상을 확인해주세요.")
+                    members = parse_members(data.get("members"))
                     order = db.execute("SELECT COUNT(*) FROM teams WHERE event_id = ?", (event_id,)).fetchone()[0]
                     item_id = db.execute(
                         "INSERT INTO teams(event_id, name, color, sort_order) VALUES (?, ?, ?, ?)",
                         (event_id, name, color, order),
                     ).lastrowid
+                    replace_members(db, item_id, members)
                 else:
                     order = db.execute("SELECT COUNT(*) FROM games WHERE event_id = ?", (event_id,)).fetchone()[0]
                     item_id = db.execute(
@@ -427,6 +527,8 @@ class Handler(BaseHTTPRequestHandler):
                         if not isinstance(color, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
                             raise ApiError(HTTPStatus.BAD_REQUEST, "조 색상을 확인해주세요.")
                         db.execute("UPDATE teams SET name = ?, color = ? WHERE id = ?", (name, color, item_id))
+                        if "members" in data:
+                            replace_members(db, item_id, parse_members(data["members"]))
                     else:
                         db.execute("UPDATE games SET name = ? WHERE id = ?", (name, item_id))
                     db.execute("UPDATE events SET updated_at = ? WHERE id = ?", (now(), row["event_id"]))
@@ -535,11 +637,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def serve_static(self, path: str) -> None:
         relative = "index.html" if path == "/" else path.lstrip("/")
-        target = (STATIC_DIR / relative).resolve()
-        if STATIC_DIR.resolve() not in target.parents and target != STATIC_DIR.resolve():
-            raise ApiError(HTTPStatus.FORBIDDEN, "접근할 수 없는 경로입니다.")
+        prefix, _, rest = relative.partition("/")
+        asset_dir = ASSET_DIRS.get(prefix) if rest else None
+        target = resolve_inside(asset_dir or STATIC_DIR, rest if asset_dir else relative)
         if not target.is_file():
-            if "." not in Path(relative).name:
+            if asset_dir is None and "." not in Path(relative).name:
                 target = STATIC_DIR / "index.html"
             else:
                 raise ApiError(HTTPStatus.NOT_FOUND, "파일을 찾을 수 없습니다.")
@@ -581,10 +683,34 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"error": "서버에서 요청을 처리하지 못했습니다."}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
 
+class Server(ThreadingHTTPServer):
+    # 현황판이 1초마다 폴링하므로 기기가 늘면 접속 요청이 몰린다.
+    # 기본 대기 큐(5)로는 넘쳐서 연결이 끊기는 경우가 있다.
+    request_queue_size = 128
+    allow_reuse_address = True
+
+
+def lan_ip() -> str | None:
+    """이 PC가 LAN에서 보이는 주소. UDP connect는 실제 통신 없이 경로만 확인한다."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        try:
+            probe.connect(("8.8.8.8", 80))
+            return probe.getsockname()[0]
+        except OSError:
+            return None
+
+
 def main() -> None:
     init_db()
-    server = ThreadingHTTPServer(("localhost", 8000), Handler)
-    print("점수 현황판 서버가 실행되었습니다: http://localhost:8000")
+    host = os.environ.get("SCOREBOARD_HOST", "0.0.0.0")
+    port = int(os.environ.get("SCOREBOARD_PORT", "8000"))
+    server = Server((host, port), Handler)
+    print("점수 현황판 서버가 실행되었습니다.")
+    print(f"  이 PC       : http://localhost:{port}")
+    if host == "0.0.0.0":
+        address = lan_ip()
+        print(f"  같은 와이파이: http://{address}:{port}" if address else "  같은 와이파이: 네트워크 주소를 확인하지 못했습니다.")
+        print("  (다른 기기에서 처음 접속할 때 Windows 방화벽 허용이 필요할 수 있습니다.)")
     print("종료하려면 Ctrl+C를 누르세요.")
     try:
         server.serve_forever()

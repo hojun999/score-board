@@ -109,6 +109,7 @@ function eventCard(event) {
       <div class="event-meta">${formattedDate(event.event_date)}</div>
       <div class="event-stats">
         <div class="event-stat"><strong>${event.team_count}</strong><span>조</span></div>
+        <div class="event-stat"><strong>${event.member_count ?? 0}</strong><span>조원</span></div>
         <div class="event-stat"><strong>${event.game_count}</strong><span>게임</span></div>
       </div>
       <div class="actions">
@@ -134,7 +135,7 @@ function showCreate() {
         </div>
         <div class="builder">
           <div class="builder-box">
-            <div class="section-head"><div><h2>조 <span class="count" id="team-count"></span></h2></div><button class="btn small" type="button" id="add-team-row">＋ 조 추가</button></div>
+            <div class="section-head"><div><h2>조 <span class="count" id="team-count"></span></h2><p class="section-note">조원 이름은 쉼표로 구분해 적습니다.</p></div><button class="btn small" type="button" id="add-team-row">＋ 조 추가</button></div>
             <div class="builder-list" id="team-builder"></div>
           </div>
           <div class="builder-box">
@@ -155,6 +156,7 @@ function showCreate() {
         <input class="color-input" type="color" value="${palette[index % palette.length]}" aria-label="조 색상">
         <input class="input" name="team-name" maxlength="40" required value="${escapeHtml(name || `${index + 1}조`)}" aria-label="조 이름">
         <button class="btn icon small danger remove-row" type="button" aria-label="조 삭제">×</button>
+        <input class="input member-input" name="team-members" data-member-input placeholder="조원 이름 (쉼표로 구분, 선택사항)" aria-label="조원 이름">
       </div>`);
     updateBuilderCounts();
   };
@@ -188,7 +190,11 @@ function showCreate() {
   document.querySelector("#create-form").addEventListener("submit", async event => {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
-    const teams = [...teamBuilder.children].map(row => ({ name: row.querySelector('[name="team-name"]').value, color: row.querySelector('[type="color"]').value }));
+    const teams = [...teamBuilder.children].map(row => ({
+      name: row.querySelector('[name="team-name"]').value,
+      color: row.querySelector('[type="color"]').value,
+      members: row.querySelector("[data-member-input]").value,
+    }));
     const games = [...gameBuilder.querySelectorAll('[name="game-name"]')].map(input => input.value);
     try {
       const result = await api("/api/events", { method: "POST", body: { name: form.get("name"), event_date: form.get("event_date"), description: form.get("description"), teams, games } });
@@ -229,12 +235,13 @@ function renderManage() {
     </section>
     <div class="manage-grid">
       <section class="card section">
-        <div class="section-head"><div><h2>조 <span class="count">${teams.length}개</span></h2><p class="section-note">색상과 표시 순서를 변경할 수 있습니다.</p></div></div>
+        <div class="section-head"><div><h2>조 <span class="count">${teams.length}개 · 조원 ${teams.reduce((sum, team) => sum + (team.members?.length || 0), 0)}명</span></h2><p class="section-note">색상, 조원, 표시 순서를 변경할 수 있습니다.</p></div></div>
         <div class="edit-list">${teams.map((team, index) => teamEditRow(team, index, teams.length)).join("") || '<div class="empty">등록된 조가 없습니다.</div>'}</div>
-        <form id="add-team" class="inline-actions" style="margin-top:14px">
+        <form id="add-team" class="add-team-form" style="margin-top:14px">
           <input class="color-input" name="color" type="color" value="${palette[teams.length % palette.length]}" aria-label="새 조 색상">
-          <input class="input" name="name" maxlength="40" required placeholder="새 조 이름" style="flex:1">
+          <input class="input" name="name" maxlength="40" required placeholder="새 조 이름">
           <button class="btn" type="submit">＋ 추가</button>
+          <input class="input" name="members" maxlength="700" placeholder="조원 이름 (쉼표로 구분, 선택사항)" aria-label="새 조 조원">
         </form>
       </section>
       <section class="card section">
@@ -252,6 +259,10 @@ function renderManage() {
       </div>
     </section>
     <section class="card section danger-zone">
+      <div><h2>전체 점수 초기화</h2><p class="section-note">이 행사에 기록된 모든 점수를 지웁니다. 조·게임·라운드 구성은 그대로 남아 바로 다시 채점할 수 있습니다.</p></div>
+      <button class="btn danger" id="reset-scores">전체 점수 초기화</button>
+    </section>
+    <section class="card section danger-zone">
       <div><h2>행사 삭제</h2><p class="section-note">모든 조, 게임, 라운드 점수가 함께 삭제되며 되돌릴 수 없습니다.</p></div>
       <button class="btn danger" id="delete-event">행사 삭제</button>
     </section>`);
@@ -262,6 +273,7 @@ function renderManage() {
   document.querySelector("#event-form").addEventListener("submit", saveEventInfo);
   document.querySelector("#add-team").addEventListener("submit", addManagedItem);
   document.querySelector("#add-game").addEventListener("submit", addManagedItem);
+  document.querySelector("#reset-scores").addEventListener("click", resetScores);
   document.querySelector("#delete-event").addEventListener("click", deleteEvent);
   document.querySelectorAll("[data-edit-item]").forEach(button => button.addEventListener("click", editManagedItem));
   document.querySelectorAll("[data-delete-item]").forEach(button => button.addEventListener("click", deleteManagedItem));
@@ -269,6 +281,7 @@ function renderManage() {
 }
 
 function teamEditRow(team, index, count) {
+  const members = team.members || [];
   return `<div class="edit-row" data-team-row="${team.id}">
     <input class="color-input" type="color" value="${team.color}" aria-label="${escapeHtml(team.name)} 색상">
     <input type="text" maxlength="40" value="${escapeHtml(team.name)}" aria-label="조 이름">
@@ -278,6 +291,10 @@ function teamEditRow(team, index, count) {
       <button class="btn small" data-edit-item="teams" data-id="${team.id}">저장</button>
       <button class="btn icon small danger" data-delete-item="teams" data-id="${team.id}">×</button>
     </div>
+    <label class="member-field">
+      <span class="member-label">조원 <b>${members.length}명</b> · 쉼표로 구분</span>
+      <input type="text" data-member-input maxlength="700" value="${escapeHtml(members.map(member => member.name).join(", "))}" placeholder="예: 홍길동, 김철수" aria-label="${escapeHtml(team.name)} 조원">
+    </label>
   </div>`;
 }
 
@@ -319,7 +336,10 @@ async function editManagedItem(eventObject) {
   const kind = button.dataset.editItem;
   const row = button.closest(".edit-row");
   const body = { name: row.querySelector('input[type="text"]').value };
-  if (kind === "teams") body.color = row.querySelector('input[type="color"]').value;
+  if (kind === "teams") {
+    body.color = row.querySelector('input[type="color"]').value;
+    body.members = row.querySelector("[data-member-input]").value;
+  }
   try {
     await api(`/api/${kind}/${button.dataset.id}`, { method: "PATCH", body });
     toast("변경사항을 저장했습니다."); await showManage(state.detail.event.id);
@@ -348,6 +368,16 @@ async function reorderManagedItem(eventObject) {
   try {
     await api(`/api/events/${state.detail.event.id}/${kind}/reorder`, { method: "POST", body: { ids: items.map(item => item.id) } });
     await showManage(state.detail.event.id);
+  } catch (error) { toast(error.message, true); }
+}
+
+async function resetScores() {
+  const { id, name } = state.detail.event;
+  if (!confirm(`"${name}"에 기록된 모든 점수를 지웁니다.\n조와 게임 구성은 그대로 남습니다. 계속할까요?`)) return;
+  try {
+    const result = await api(`/api/events/${id}/scores/reset`, { method: "POST", body: { confirm: true } });
+    toast(result.deleted ? `점수 ${result.deleted}건을 초기화했습니다.` : "지울 점수가 없습니다.");
+    await showManage(id);
   } catch (error) { toast(error.message, true); }
 }
 
@@ -438,6 +468,16 @@ function renderScoring() {
   document.querySelectorAll("[data-score-input]").forEach(input => input.addEventListener("blur", () => setTableScore(input)));
 }
 
+function memberNames(team) {
+  return (team.members || []).map(member => member.name);
+}
+
+function memberLine(team) {
+  const names = memberNames(team);
+  if (!names.length) return "";
+  return `<div class="member-line" title="${escapeHtml(names.join(", "))}">${escapeHtml(names.join(" · "))}</div>`;
+}
+
 function buttonScoring(game, round, teams) {
   return `
     <div class="score-toolbar">
@@ -447,7 +487,7 @@ function buttonScoring(game, round, teams) {
     <div class="team-score-grid">${teams.map(team => {
       const points = round?.scores[String(team.id)] ?? 0;
       return `<article class="card team-score-card" style="--team-color:${team.color}">
-        <div class="team-score-head"><span class="team-name">${escapeHtml(team.name)}</span><button class="score-value" data-edit-score data-round-id="${round?.id}" data-team-id="${team.id}" data-value="${points}" title="클릭하여 직접 수정">${points.toLocaleString()}</button></div>
+        <div class="team-score-head"><div><span class="team-name">${escapeHtml(team.name)}</span>${memberLine(team)}</div><button class="score-value" data-edit-score data-round-id="${round?.id}" data-team-id="${team.id}" data-value="${points}" title="클릭하여 직접 수정">${points.toLocaleString()}</button></div>
         <div class="delta-buttons">
           <button class="delta minus" data-delta="-50" data-round-id="${round?.id}" data-team-id="${team.id}">−50</button>
           <button class="delta plus" data-delta="50" data-round-id="${round?.id}" data-team-id="${team.id}">+50</button>
@@ -535,33 +575,130 @@ async function loadBoard(eventId) {
     if (hash !== state.boardHash) {
       state.board = board; state.boardHash = hash; renderBoard();
     }
+    document.querySelector("#board-alert")?.setAttribute("hidden", "");
   } catch (error) {
-    const status = document.querySelector("#board-connection");
-    if (status) status.innerHTML = `<span style="color:#f97066">연결 확인 필요</span>`;
-    if (!state.board) app.innerHTML = `<div class="scoreboard-page"><div class="board-empty">${escapeHtml(error.message)}</div></div>`;
+    const alert = document.querySelector("#board-alert");
+    if (alert) alert.removeAttribute("hidden");
+    else if (!state.board) app.innerHTML = `<main class="board"><div class="board-empty">${escapeHtml(error.message)}</div></main>`;
   }
+}
+
+// 배경 장식은 MainFont(픽셀) 글자띠 + 흐리게 깔린 마스코트로 만든다.
+function boardBackdrop() {
+  const strip = "PANDORA_CUBE ★ ".repeat(14);
+  return `<div class="board-backdrop" aria-hidden="true">
+    ${[0, 1, 2].map(index => `<div class="backdrop-strip s${index}">${strip}</div>`).join("")}
+    <img class="backdrop-art pad" src="/Image/마스코트_배경Ver1.png" alt="">
+    <img class="backdrop-art symbol-top" src="/Image/symbol.png" alt="">
+    <img class="backdrop-art symbol-mid" src="/Image/symbol.png" alt="">
+  </div>`;
+}
+
+// 표 아래 여백을 마스코트가 지키는 자리로 쓴다.
+function boardFooterArt() {
+  return `<div class="board-foot" aria-hidden="true">
+    <img class="foot-art pad2" src="/Image/마스코트2.png" alt="">
+    <img class="foot-art buddy" src="/Image/PQ.png" alt="">
+  </div>`;
+}
+
+// featured는 가운데 자리 한 장만이다. 1위가 동점이라 rank 1 카드가 둘이어도
+// 왕관과 마스코트가 겹쳐 헤더를 가리지 않게 한 장에만 붙인다.
+// 시상대는 멀리서도 읽혀야 해서 등수·조 이름·점수만 크게 싣는다.
+// 게임별 점수와 조원은 아래 표에서 확인한다.
+function podiumCard(team, featured) {
+  return `<article class="podium-card rank-${team.rank}" style="--team-color:${team.color}">
+    ${featured ? '<img class="podium-champ" src="/Image/마스코트_배경Ver2.png" alt="1위 마스코트">' : ""}
+    <div class="podium-crown">${featured ? "👑" : ""}</div>
+    <div class="podium-rank">${team.rank}등</div>
+    <h2 class="podium-name">${escapeHtml(team.name)}</h2>
+    <div class="podium-score"><b>${team.total.toLocaleString()}</b><span>점</span></div>
+  </article>`;
+}
+
+function boardRow(team, games) {
+  const names = memberNames(team);
+  return `<tr>
+    <td><span class="rank-medal ${team.rank === 1 ? "first" : team.rank === 2 ? "second" : team.rank === 3 ? "third" : ""}">${team.rank || "-"}</span></td>
+    <td>
+      <div class="board-team"><span class="team-dot" style="--team-color:${team.color}"></span>${escapeHtml(team.name)}</div>
+      ${names.length ? `<div class="board-members">${escapeHtml(names.join(" · "))}</div>` : ""}
+    </td>
+    ${team.game_scores.map((score, index) => `<td class="hover-score" tabindex="0">${score.total.toLocaleString()}<div class="tooltip"><strong>${escapeHtml(games[index].name)} · ${escapeHtml(team.name)}</strong>${score.rounds.map(round => `<div class="tooltip-row"><span>${round.round_number}라운드</span><b>${round.points.toLocaleString()}점</b></div>`).join("")}</div></td>`).join("")}
+    <td class="board-total">${team.total.toLocaleString()}</td>
+  </tr>`;
+}
+
+// 조·게임 수는 행사마다 다른데 현황판은 스크롤 없이 한 화면에 다 보여야 한다.
+// 본문 실제 높이를 재서 남는 높이에 맞게 zoom을 걸어 통째로 줄인다.
+// (transform: scale과 달리 zoom은 다시 레이아웃하므로 글자가 흐려지지 않는다.)
+function fitBoard() {
+  const board = app.querySelector(".board");
+  const inner = app.querySelector(".board-inner");
+  if (!board || !inner) return;
+
+  inner.style.zoom = "1";
+  inner.style.height = "auto";
+  const foot = app.querySelector(".board-foot");
+  const available = board.clientHeight - inner.offsetTop - (foot ? foot.offsetHeight : 0);
+  const needed = inner.offsetHeight;
+  if (available <= 0 || needed <= 0) return;
+
+  if (needed > available) {
+    inner.style.zoom = String(Math.max(0.45, available / needed));
+    return;
+  }
+  // 자리가 남으면 표를 늘려 아래 여백을 없앤다. 조가 두어 개뿐일 때 행이
+  // 우스울 만큼 두꺼워지지 않도록 원래 높이의 1.5배까지만 늘린다.
+  inner.style.height = `${Math.min(available, needed * 1.5)}px`;
 }
 
 function renderBoard() {
   const { event, games, teams } = state.board;
   document.title = `${event.name} · 점수 현황`;
-  app.innerHTML = `<main class="scoreboard-page">
-    <header class="board-head">
-      <div><div class="board-kicker">Live Scoreboard · ${escapeHtml(event.status)}</div><h1>${escapeHtml(event.name)}</h1></div>
-      <div class="board-status" id="board-connection"><span class="live-dot"></span><span>점수 자동 갱신 중</span></div>
-    </header>
-    <section class="board-panel">
-      ${teams.length ? `<table class="board-table">
-        <thead><tr><th>순위</th><th style="text-align:left">조</th>${games.map(game => `<th>${escapeHtml(game.name)}</th>`).join("")}<th>최종 합계</th></tr></thead>
-        <tbody>${teams.map(team => `<tr>
-          <td><span class="rank-medal ${team.rank === 1 ? "first" : team.rank === 2 ? "second" : team.rank === 3 ? "third" : ""}">${team.rank || "-"}</span></td>
-          <td><div class="board-team"><span class="team-dot" style="--team-color:${team.color}"></span>${escapeHtml(team.name)}</div></td>
-          ${team.game_scores.map((score, index) => `<td class="hover-score" tabindex="0">${score.total.toLocaleString()}<div class="tooltip"><strong>${escapeHtml(games[index].name)} · ${escapeHtml(team.name)}</strong>${score.rounds.map(round => `<div class="tooltip-row"><span>${round.round_number}라운드</span><b>${round.points.toLocaleString()}점</b></div>`).join("")}</div></td>`).join("")}
-          <td class="board-total">${team.total.toLocaleString()}</td>
-        </tr>`).join("")}</tbody>
-      </table>` : '<div class="board-empty">등록된 조가 없습니다.</div>'}
-    </section>
+  const memberTotal = teams.reduce((sum, team) => sum + (team.members?.length || 0), 0);
+  const podium = state.board.has_scores ? teams.filter(team => team.rank && team.rank <= 3).slice(0, 3) : [];
+  // 시상대처럼 1위를 가운데 두고 2·3위를 양옆에 세운다.
+  const ordered = podium.length === 3 ? [podium[1], podium[0], podium[2]] : podium;
+  const centerSlot = podium.length === 3 ? 1 : 0;
+
+  app.innerHTML = `<main class="board">
+    ${boardBackdrop()}
+    <div class="board-inner">
+      <header class="board-head">
+        <img class="board-mascot" src="/Image/마스코트1.png" alt="모아스코어 마스코트">
+        <div class="board-title">
+          <p class="board-kicker">LIVE SCOREBOARD</p>
+          <h1>${escapeHtml(event.name)}</h1>
+          <p class="board-sub">
+            <span class="chip ${statusClass(event.status)}">${escapeHtml(event.status)}</span>
+            <span>${formattedDate(event.event_date)}</span>
+            <span>${teams.length}개 조 · 조원 ${memberTotal}명 · ${games.length}개 게임</span>
+          </p>
+        </div>
+        <div class="board-brand">
+          <img src="/Image/symbol.png" alt="">
+          <span>PANDORA_CUBE</span>
+        </div>
+        <div class="board-alert" id="board-alert" role="status" hidden>연결 확인 필요</div>
+      </header>
+
+      ${ordered.length ? `<section class="podium">${ordered.map((team, index) => podiumCard(team, index === centerSlot)).join("")}</section>` : ""}
+
+      <section class="board-panel">
+        ${teams.length ? `<table class="board-table">
+          <thead><tr><th>순위</th><th class="team-col">조</th>${games.map(game => `<th>${escapeHtml(game.name)}</th>`).join("")}<th>최종 합계</th></tr></thead>
+          <tbody>${teams.map(team => boardRow(team, games)).join("")}</tbody>
+        </table>` : `<div class="board-empty"><img src="/Image/PQ.png" alt=""><strong>아직 등록된 조가 없습니다</strong><span>행사 관리에서 조와 조원을 추가해주세요.</span></div>`}
+      </section>
+    </div>
+    ${boardFooterArt()}
   </main>`;
+
+  fitBoard();
+  // 웹폰트가 적용되면 글자 높이가 달라진다. 화면을 그린 뒤에 걸어야
+  // document.fonts.ready가 이 화면이 쓰는 폰트를 실제로 기다린다.
+  document.fonts?.ready.then(fitBoard);
 }
 
 function start() {
@@ -569,11 +706,14 @@ function start() {
   if (params.get("view") === "scoreboard") {
     const eventId = Number(params.get("event"));
     if (!Number.isInteger(eventId) || eventId <= 0) {
-      app.innerHTML = '<div class="scoreboard-page"><div class="board-empty">행사 정보가 올바르지 않습니다.</div></div>';
+      app.innerHTML = '<main class="board"><div class="board-empty">행사 정보가 올바르지 않습니다.</div></main>';
       return;
     }
+    document.body.classList.add("board-view");
     loadBoard(eventId);
     state.boardTimer = setInterval(() => loadBoard(eventId), 1000);
+    // 창 크기나 브라우저 확대/축소가 바뀌면 맞춤 배율을 다시 계산한다.
+    window.addEventListener("resize", fitBoard);
   } else {
     showHome();
   }
